@@ -48,7 +48,7 @@ jobs:
             | tar -xz gitleaks
 
       - name: Run gitleaks
-        # Remove "|| true" to make the job blocking
+        # Retire "|| true" pour rendre le job bloquant
         run: ./gitleaks detect --source . --redact --report-format sarif --report-path gitleaks.sarif --exit-code 1 || true
 
       - name: Upload report
@@ -190,3 +190,5 @@ jobs:
           REPO_NAME=$(echo "${{ github.event.repository.name }}" | tr '[:upper:]' '[:lower:]')
           ssh -i ~/.ssh/id_ed25519 moua@${{ secrets.SERVER_HOST }} "mkdir -p /home/moua/$REPO_NAME"
           scp -i ~/.ssh/id_ed25519 -r ./* moua@${{ secrets.SERVER_HOST }}:/home/moua/$REPO_NAME/
+          # imagePullPolicy: Always + restart = the pod pulls the :latest image built above
+          ssh -i ~/.ssh/id_ed25519 moua@${{ secrets.SERVER_HOST }} "sudo k3s kubectl rollout restart deploy/futurekawa-api -n futurekawa-app && sudo k3s kubectl rollout status deploy/futurekawa-api -n futurekawa-app --timeout=180s"
