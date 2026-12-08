@@ -75,7 +75,7 @@ erDiagram
 
 | Table | Lignes | Détail |
 |---|---|---|
-| country | 3 | 1 Brazil, 2 Ecuador, 3 Colombia |
+| country | 3 | Brazil, Ecuador, Colombia |
 | warehouse | 3 | 1 par pays (anciens `entrepot-bresil-1`…), `address` vide |
 | farm | 3 | Fazenda Santa Ines, Zaruma exploitation, Salento exploitation |
 | sensor | 3 | 1 par entrepôt, `mqtt_topic` = topic réel du capteur |
@@ -97,10 +97,14 @@ erDiagram
 
 ## Intégration CRM (Odoo)
 
+Aucun code ne dépend du nom d'un pays : la clé Odoo, le routage du backend et le
+front n'utilisent que `country.id`. Renommer un pays ne change que l'affichage.
+
+
 | Champ Odoo `stock.lot` | Valeur FutureKawa |
 |---|---|
-| `name`, `x_futurekawa_lot_id` | `<nom du pays en minuscules>:<batch.id>`, ex. `brazil:1` |
-| `x_futurekawa_pays` | `brazil` / `ecuador` / `colombia` |
+| `name`, `x_futurekawa_lot_id` | `<country.id>:<batch.id>`, ex. `1:1` |
+| `x_futurekawa_pays` | `country.name` (affichage seulement) |
 | `x_futurekawa_exploitation` | `farm.name` |
 | `x_futurekawa_entrepot_id` | `batch.warehouse_id` |
 | `x_futurekawa_date_stockage` | `batch.storage_date` |
