@@ -1,77 +1,44 @@
 """Build and send the alert summary e-mail (specification III.4).
 
-A single e-mail per country and per check cycle (not one e-mail per individual
-alert): it lists each expired batch, then the state of the temperature/humidity
-thresholds per warehouse (too high / too low) based on the latest reading.
-
-In local/demo, the target SMTP server is Mailpit (see MQTT_Broker/docker-compose.yml):
-e-mails never reach real addresses, they are visible in Mailpit's web UI
-(http://localhost:8025). Just change SMTP_HOST/SMTP_PORT to point at a real SMTP
-relay in production.
+One e-mail per country and per check cycle: expired batches, then the
+temperature/humidity state of each sensor based on its latest reading.
+Locally the SMTP server is Mailpit: e-mails never reach real addresses.
 """
-
 import os
 import smtplib
 from email.message import EmailMessage
 
-from app.models import Batch, Measure
+from app.models import Batch, Country, Measurement
 
 SMTP_HOST = os.getenv("SMTP_HOST", "localhost")
 SMTP_PORT = int(os.getenv("SMTP_PORT", "1025"))
 SMTP_FROM = os.getenv("SMTP_FROM", "alerts@futurekawa.local")
 
-# Operations manager per country — alert recipient (specification III.4).
-MANAGER_EMAILS: dict[str, str] = {
-    "brazil": os.getenv("BRAZIL_MANAGER_EMAIL", "manager.brazil@futurekawa.local"),
-    "ecuador": os.getenv("ECUADOR_MANAGER_EMAIL", "manager.ecuador@futurekawa.local"),
-    "colombia": os.getenv("COLOMBIA_MANAGER_EMAIL", "manager.colombia@futurekawa.local"),
-}
-
 
 def build_summary_email(
-    country: str,
+    country: Country,
     problematic_batches: list[tuple[Batch, str]],
-    threshold_anomalies: list[tuple[Measure, dict]],
+    threshold_anomalies: list[tuple[Measurement, dict]],
 ) -> tuple[str, str]:
-    nb_batches = len(problematic_batches)
-    nb_thresholds = len(threshold_anomalies)
-
     subject = (
-        f"[FutureKawa] Alert summary {country} — {nb_batches} expired batch(es), "
-        f"{nb_thresholds} threshold(s) exceeded"
+        f"[FutureKawa] Alert summary {country.name} — {len(problematic_batches)} expired batch(es), "
+        f"{len(threshold_anomalies)} threshold(s) exceeded"
     )
-
-    lines = [
-        "Hello,",
-        "",
-        f"Summary of active alerts for {country}:",
-        "",
-        f"Expired batches ({nb_batches}):",
-    ]
+    lines = ["Hello,", "", f"Summary of active alerts for {country.name}:", "",
+             f"Expired batches ({len(problematic_batches)}):"]
     if not problematic_batches:
         lines.append("  - None.")
-    else:
-        for batch, reason in problematic_batches:
-            lines.append(
-                f"  - {batch.id} ({batch.farm}, warehouse {batch.warehouse_id}): {reason}"
-            )
-
-    lines += ["", f"Storage thresholds exceeded ({nb_thresholds}):"]
+    for batch, reason in problematic_batches:
+        farm = batch.farm.name if batch.farm else "?"
+        lines.append(f"  - Batch #{batch.id} ({farm}, warehouse #{batch.warehouse_id}): {reason}")
+    lines += ["", f"Storage thresholds exceeded ({len(threshold_anomalies)}):"]
     if not threshold_anomalies:
         lines.append("  - None.")
-    else:
-        for measure, anomaly in threshold_anomalies:
-            lines.append(
-                f"  - Warehouse {measure.warehouse_id}: {anomaly['reason']} "
-                f"(read on {measure.timestamp})"
-            )
-
-    lines += [
-        "",
-        "Please check these items as soon as possible.",
-        "",
-        "-- FutureKawa monitoring platform (periodic summary)",
-    ]
+    for measurement, anomaly in threshold_anomalies:
+        sensor = measurement.sensor.description if measurement.sensor else f"sensor #{measurement.sensor_id}"
+        lines.append(f"  - {sensor}: {anomaly['reason']} (read on {measurement.timestamp})")
+    lines += ["", "Please check these items as soon as possible.", "",
+              "-- FutureKawa monitoring platform (periodic summary)"]
     return subject, "\n".join(lines)
 
 
@@ -81,6 +48,5 @@ def send_email(recipient: str, subject: str, body: str) -> None:
     message["From"] = SMTP_FROM
     message["To"] = recipient
     message.set_content(body)
-
     with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=5) as smtp:
         smtp.send_message(message)

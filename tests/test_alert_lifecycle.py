@@ -1,221 +1,138 @@
-"""Lifecycle of persisted alerts: opening, deduplication, acknowledgement,
-automatic resolution when the anomaly disappears."""
+from unittest.mock import patch
 
-from datetime import date, datetime, timedelta, timezone
-
-from app.models import Alert, Batch, Measure
+from app.models import Alert, Country
 from app.services import alert_lifecycle
+from app.services.alerts import evaluate_quality
+from app.services.email import build_summary_email
+from tests.conftest import add_batch, add_measurement
 
 
-def _batch(db, batch_id, days, country="brazil", warehouse="warehouse-brazil-1"):
-    db.add(Batch(
-        id=batch_id, country=country, farm="Fazenda Test",
-        warehouse_id=warehouse, storage_date=date.today() - timedelta(days=days),
-    ))
+# --- Quality scale (pure) ----------------------------------------------------
+
+def _country():
+    return Country(name="Brazil", ideal_temperature=29, temperature_threshold=3,
+                   ideal_humidity=55, humidity_threshold=2, manager_email="x@y.z")
+
+
+def test_quality_tiers():
+    tiers = lambda t: evaluate_quality(t, 55, _country())[0]["tier"]  # noqa: E731
+    assert [tiers(29.5), tiers(30.5), tiers(31.9), tiers(34), tiers(36)] == [
+        "excellent", "good", "fair", "low", "critical"]
+
+
+def test_quality_reason_gives_direction_and_bounds():
+    temp = evaluate_quality(25, 55, _country())[0]
+    assert temp["direction"] == "too low"
+    assert "26.0–32.0" in temp["reason"]
+
+
+# --- Lifecycle ---------------------------------------------------------------
+
+def test_sync_opens_updates_and_ends(db, world):
+    add_measurement(db, sensor_id=1, temperature=40, humidity=55)
+    assert alert_lifecycle.sync(db) == {"opened": 1, "updated": 0, "ended": 0}
+    assert alert_lifecycle.sync(db) == {"opened": 0, "updated": 0, "ended": 0}  # idempotent
+
+    add_measurement(db, sensor_id=1, temperature=34, humidity=55)  # still out of range, now "low"
+    assert alert_lifecycle.sync(db) == {"opened": 0, "updated": 1, "ended": 0}
+    [alert] = db.query(Alert).all()
+    assert alert.severity == "low"
+
+    add_measurement(db, sensor_id=1, temperature=29, humidity=55)  # back to normal
+    assert alert_lifecycle.sync(db) == {"opened": 0, "updated": 0, "ended": 1}
+    assert alert.end_date is not None and alert.ended_by == "system"
+
+
+def test_two_metrics_two_alerts(db, world):
+    add_measurement(db, sensor_id=1, temperature=40, humidity=70)
+    assert alert_lifecycle.sync(db)["opened"] == 2
+
+
+def test_expiration_alert_is_deduplicated_by_batch(db, world):
+    batch = add_batch(db, age_days=400)
+    assert alert_lifecycle.sync(db)["opened"] == 1
+    assert alert_lifecycle.sync(db)["opened"] == 0
+    [alert] = db.query(Alert).all()
+    assert alert.type == "expiration" and alert.measurement_id is None
+    assert alert_lifecycle.batch_id_of(alert) == batch.id
+    assert alert_lifecycle.country_id_of(db, alert) == 1
+
+
+def test_sync_by_country_leaves_other_countries_alone(db, world):
+    add_measurement(db, sensor_id=1, temperature=40, humidity=55)
+    add_measurement(db, sensor_id=2, temperature=40, humidity=60)
+    assert alert_lifecycle.sync(db, country_id=1)["opened"] == 1
+    assert alert_lifecycle.sync(db, country_id=2)["opened"] == 1
+    assert alert_lifecycle.sync(db, country_id=1) == {"opened": 0, "updated": 0, "ended": 0}
+
+
+def test_manual_end_then_reopened_if_anomaly_persists(client, db, world):
+    add_measurement(db, sensor_id=1, temperature=40, humidity=55)
+    alert_lifecycle.sync(db)
+    alert_id = db.query(Alert).one().id
+    r = client.patch(f"/alerts/{alert_id}/end", json={"by": "noa"})
+    assert r.status_code == 200 and r.json()["ended_by"] == "noa"
+    assert client.patch(f"/alerts/{alert_id}/end").status_code == 404
+    assert alert_lifecycle.sync(db)["opened"] == 1
+
+
+def test_journal_filters_status_and_country(client, db, world):
+    add_measurement(db, sensor_id=1, temperature=40, humidity=55)
+    add_measurement(db, sensor_id=2, temperature=40, humidity=60)
+    alert_lifecycle.sync(db)
+    first = db.query(Alert).first().id
+    client.patch(f"/alerts/{first}/end")
+    assert client.get("/alerts/journal?status=open").json()["total"] == 1
+    assert client.get("/alerts/journal?status=ended").json()["total"] == 1
+    page = client.get("/alerts/journal?country_id=2").json()
+    assert page["total"] == 1
+    assert page["items"][0]["measurement"]["sensor"]["warehouse_id"] == 2
+    assert client.get("/alerts/journal?status=acknowledged").status_code == 422
+
+
+# --- E-mail ------------------------------------------------------------------
+
+def test_summary_email_content(db, world):
+    batch = add_batch(db, age_days=400)
+    from app.services.alerts import compute_alerts
+    add_measurement(db, sensor_id=1, temperature=40, humidity=55)
+    batches, out_of_range = compute_alerts(db, 1)
+    anomalies = [(m, a) for m, _r, _s, found in out_of_range for a in found]
+    subject, body = build_summary_email(world["brazil"], batches, anomalies)
+    assert "Brazil" in subject and "1 expired batch(es)" in subject
+    assert f"Batch #{batch.id}" in body
+    assert "BR sensor: temperature too high" in body
+
+
+def test_notifier_emails_once_per_new_alert(db, world, monkeypatch):
+    import app.services.notifier as notifier
+    monkeypatch.setattr(notifier, "SessionLocal", lambda: _NoClose(db))
+    add_measurement(db, sensor_id=1, temperature=40, humidity=55)
+    with patch.object(notifier, "send_email") as send:
+        assert notifier.check_and_notify() == 1
+        assert notifier.check_and_notify() == 0  # already e-mailed
+    assert send.call_args.args[0] == "br@futurekawa.local"
+    assert db.query(Alert).one().email_sent_date is not None
+
+
+def test_notifier_skips_countries_with_alerts_off(db, world, monkeypatch):
+    import app.services.notifier as notifier
+    monkeypatch.setattr(notifier, "SessionLocal", lambda: _NoClose(db))
+    world["brazil"].alerts_activated = False
     db.commit()
+    add_measurement(db, sensor_id=1, temperature=40, humidity=55)
+    with patch.object(notifier, "send_email") as send:
+        assert notifier.check_and_notify() == 0
+    send.assert_not_called()
 
 
-def _measure(db, mid, temp, hum, warehouse="warehouse-brazil-1", when=None):
-    db.add(Measure(
-        id=mid, warehouse_id=warehouse, temperature=temp, humidity=hum,
-        timestamp=when or datetime.now(timezone.utc),
-    ))
-    db.commit()
+class _NoClose:
+    """The notifier closes its session; the test still needs it afterwards."""
+    def __init__(self, db):
+        self._db = db
 
+    def __getattr__(self, name):
+        return getattr(self._db, name)
 
-class TestOpening:
-    def test_expired_batch_opens_an_alert(self, client, db):
-        _batch(db, "LOT-EXPIRED", 400)
-
-        report = alert_lifecycle.sync(db)
-
-        assert report["opened"] == 1
-        alert = db.query(Alert).one()
-        assert alert.type == "expiration"
-        assert alert.batch_id == "LOT-EXPIRED"
-        assert alert.resolved_at is None
-
-    def test_two_out_of_range_metrics_open_two_alerts(self, client, db):
-        _batch(db, "LOT-OK", 10)
-        _measure(db, "M-DOUBLE", 40.0, 40.0)
-
-        alert_lifecycle.sync(db)
-
-        types = sorted(a.type for a in db.query(Alert).all())
-        assert types == ["humidity", "temperature"]
-
-    def test_compliant_measure_opens_nothing(self, client, db):
-        _batch(db, "LOT-OK", 10)
-        _measure(db, "M-OK", 29.0, 55.0)
-
-        alert_lifecycle.sync(db)
-
-        assert db.query(Alert).count() == 0
-
-    def test_critical_severity_beyond_double_tolerance(self, client, db):
-        _batch(db, "LOT-OK", 10)
-        _measure(db, "M-CRITICAL", 40.0, 55.0)
-
-        alert_lifecycle.sync(db)
-
-        assert db.query(Alert).one().severity == "critical"
-
-
-class TestDeduplication:
-    def test_two_cycles_open_only_one_alert(self, client, db):
-        _batch(db, "LOT-EXPIRED", 400)
-
-        alert_lifecycle.sync(db)
-        second = alert_lifecycle.sync(db)
-
-        assert second["opened"] == 0
-        assert db.query(Alert).count() == 1
-
-    def test_message_updated_without_duplicate(self, client, db):
-        _batch(db, "LOT-OK", 10)
-        _measure(db, "M1", 33.0, 55.0, when=datetime.now(timezone.utc) - timedelta(hours=1))
-        alert_lifecycle.sync(db)
-        assert db.query(Alert).one().severity == "low"
-
-        # A more recent, more severe measure on the same warehouse.
-        _measure(db, "M2", 45.0, 55.0)
-        report = alert_lifecycle.sync(db)
-
-        assert report["opened"] == 0
-        assert report["updated"] == 1
-        alert = db.query(Alert).one()
-        assert alert.severity == "critical"
-        assert alert.measure_id == "M2"
-
-
-class TestResolution:
-    def test_return_to_normal_resolves_automatically(self, client, db):
-        _batch(db, "LOT-OK", 10)
-        _measure(db, "M-HOT", 40.0, 55.0, when=datetime.now(timezone.utc) - timedelta(hours=1))
-        alert_lifecycle.sync(db)
-        assert db.query(Alert).one().resolved_at is None
-
-        _measure(db, "M-NORMAL", 29.0, 55.0)
-        report = alert_lifecycle.sync(db)
-
-        assert report["resolved"] == 1
-        assert db.query(Alert).one().resolved_at is not None
-
-    def test_a_persistent_anomaly_reopens_after_manual_resolution(self, client, db):
-        _batch(db, "LOT-OK", 10)
-        _measure(db, "M-HOT", 40.0, 55.0)
-        alert_lifecycle.sync(db)
-        alert_id = db.query(Alert).one().id
-
-        alert_lifecycle.resolve(db, alert_id)
-        report = alert_lifecycle.sync(db)
-
-        # The database must not claim everything is fine because someone clicked.
-        assert report["opened"] == 1
-        assert db.query(Alert).filter(Alert.resolved_at.is_(None)).count() == 1
-
-
-class TestAcknowledgement:
-    def test_acknowledge_does_not_close_the_alert(self, client, db):
-        _batch(db, "LOT-EXPIRED", 400)
-        alert_lifecycle.sync(db)
-        alert_id = db.query(Alert).one().id
-
-        r = client.patch(f"/alerts/{alert_id}/acknowledge", json={"by": "noa"})
-
-        assert r.status_code == 200
-        body = r.json()
-        assert body["acknowledged_by"] == "noa"
-        assert body["acknowledged_at"] is not None
-        assert body["resolved_at"] is None
-
-    def test_acknowledge_unknown_alert(self, client):
-        assert client.patch("/alerts/nonexistent/acknowledge").status_code == 404
-
-    def test_resolve_twice(self, client, db):
-        _batch(db, "LOT-EXPIRED", 400)
-        alert_lifecycle.sync(db)
-        alert_id = db.query(Alert).one().id
-
-        assert client.patch(f"/alerts/{alert_id}/resolve").status_code == 200
-        assert client.patch(f"/alerts/{alert_id}/resolve").status_code == 404
-
-
-class TestJournal:
-    def test_filter_by_status(self, client, db):
-        _batch(db, "LOT-A", 400)
-        _batch(db, "LOT-B", 500, warehouse="warehouse-brazil-2")
-        alert_lifecycle.sync(db)
-        first = db.query(Alert).order_by(Alert.batch_id).first()
-        client.patch(f"/alerts/{first.id}/acknowledge", json={"by": "noa"})
-
-        open_alerts = client.get("/alerts/journal?status=open").json()
-        acknowledged = client.get("/alerts/journal?status=acknowledged").json()
-
-        assert open_alerts["total"] == 1
-        assert acknowledged["total"] == 1
-        assert acknowledged["items"][0]["acknowledged_by"] == "noa"
-
-    def test_pagination(self, client, db):
-        for i in range(5):
-            _batch(db, f"LOT-{i}", 400 + i, warehouse=f"warehouse-brazil-{i}")
-        alert_lifecycle.sync(db)
-
-        page = client.get("/alerts/journal?limit=2").json()
-
-        assert page["total"] == 5
-        assert len(page["items"]) == 2
-
-    def test_filter_by_country(self, client, db):
-        _batch(db, "LOT-BR", 400, country="brazil", warehouse="warehouse-brazil-1")
-        _batch(db, "LOT-CO", 400, country="colombia", warehouse="warehouse-colombia-1")
-        alert_lifecycle.sync(db)
-
-        body = client.get("/alerts/journal?country=colombia").json()
-
-        assert body["total"] == 1
-        assert body["items"][0]["batch_id"] == "LOT-CO"
-
-    def test_sync_endpoint(self, client, db):
-        _batch(db, "LOT-EXPIRED", 400)
-
-        body = client.post("/alerts/sync").json()
-
-        assert body == {"opened": 1, "updated": 0, "resolved": 0}
-
-
-class TestEmailDeduplication:
-    def test_the_second_cycle_sends_nothing(self, client, db):
-        from unittest.mock import patch
-
-        from app.services import notifier
-
-        _batch(db, "LOT-EXPIRED", 400)
-
-        with patch("app.services.notifier.send_email") as mock_send:
-            notifier.check_and_notify(["brazil"])
-            notifier.check_and_notify(["brazil"])
-
-        assert mock_send.call_count == 1
-
-    def test_deduplication_survives_restart(self, client, db):
-        """The real contribution of persistence: before, the in-memory dict was
-        reset and a restart re-sent an already sent e-mail."""
-        from unittest.mock import patch
-
-        from app.services import notifier
-
-        _batch(db, "LOT-EXPIRED", 400)
-
-        with patch("app.services.notifier.send_email") as mock_send:
-            notifier.check_and_notify(["brazil"])
-
-        # Simulates a restart: no in-memory state is kept.
-        import importlib
-        importlib.reload(notifier)
-
-        with patch("app.services.notifier.send_email") as mock_after:
-            sent = notifier.check_and_notify(["brazil"])
-
-        assert sent == 0
-        mock_after.assert_not_called()
+    def close(self):
+        pass

@@ -1,128 +1,134 @@
-from datetime import date, datetime
+from datetime import datetime
 from typing import Optional
+
 from pydantic import BaseModel, Field
 
 
+class _Orm(BaseModel):
+    model_config = {"from_attributes": True}
+
+
+# --- Reference data -------------------------------------------------------
+
+class CountryOut(_Orm):
+    id: int
+    name: str
+    ideal_temperature: float
+    temperature_threshold: float
+    ideal_humidity: float
+    humidity_threshold: float
+    manager_email: str
+    alerts_activated: bool
+    last_updated: Optional[datetime] = None
+
+
+class CountryUpdate(BaseModel):
+    """Partial update: the router applies model_dump(exclude_unset=True), so a
+    PATCH carrying one threshold does not reset the others."""
+    name: Optional[str] = Field(None, min_length=1, max_length=60)
+    ideal_temperature: Optional[float] = Field(None, ge=-50, le=80)
+    temperature_threshold: Optional[float] = Field(None, gt=0, le=50)
+    ideal_humidity: Optional[float] = Field(None, ge=0, le=100)
+    humidity_threshold: Optional[float] = Field(None, gt=0, le=50)
+    manager_email: Optional[str] = Field(None, max_length=120, pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+    alerts_activated: Optional[bool] = None
+
+
+class WarehouseOut(_Orm):
+    id: int
+    address: Optional[str] = None
+    country_id: Optional[int] = None
+
+
+class FarmOut(_Orm):
+    id: int
+    name: Optional[str] = None
+    location: str
+    country_id: Optional[int] = None
+
+
+class SensorOut(_Orm):
+    id: int
+    description: str
+    mqtt_topic: str
+    warehouse_id: Optional[int] = None
+
+
+# --- Batches --------------------------------------------------------------
+
 class BatchCreate(BaseModel):
-    id: str
-    country: str
-    farm: str
-    warehouse_id: str
-    storage_date: date
+    storage_date: datetime
+    warehouse_id: int
+    farm_id: int
 
 
 class BatchUpdate(BaseModel):
-    """Partial update of a batch. Used by downstream synchronisation from Odoo
-    and by the head office. `status` is deliberately not editable: it is
-    recomputed from the storage date and the shelf life of the country."""
-
-    country: Optional[str] = Field(None, min_length=1, max_length=50)
-    farm: Optional[str] = Field(None, min_length=1, max_length=100)
-    warehouse_id: Optional[str] = Field(None, min_length=1, max_length=50)
-    storage_date: Optional[date] = None
+    """Partial update (Odoo downstream sync, head office). `status` is not
+    editable: it is recomputed from the storage date."""
+    storage_date: Optional[datetime] = None
+    warehouse_id: Optional[int] = None
+    farm_id: Optional[int] = None
 
 
-class BatchOut(BaseModel):
-    id: str
-    country: str
-    farm: str
-    warehouse_id: str
-    storage_date: date
+class BatchOut(_Orm):
+    id: int
+    storage_date: datetime
     status: str
+    warehouse_id: Optional[int] = None
+    farm_id: Optional[int] = None
+    warehouse: Optional[WarehouseOut] = None
+    farm: Optional[FarmOut] = None
 
-    model_config = {"from_attributes": True}
 
+# --- Measurements ---------------------------------------------------------
 
-class MeasureCreate(BaseModel):
-    id: str
-    warehouse_id: str
+class MeasurementOut(_Orm):
+    id: int
     temperature: float
     humidity: float
-    batch_id: Optional[str] = None
+    timestamp: Optional[datetime] = None
+    sensor_id: Optional[int] = None
+    batch_id: Optional[int] = None
+    sensor: Optional[SensorOut] = None
 
 
+class MeasurementPage(BaseModel):
+    items: list[MeasurementOut]
+    total: int
+    limit: int
+    offset: int
 
-class MeasureOut(BaseModel):
-    id: str
-    warehouse_id: str
-    temperature: float
-    humidity: float
-    timestamp: datetime
-    batch_id: Optional[str] = None
-    
-    batch: Optional[BatchOut] = None
 
-    model_config = {"from_attributes": True}
-
+# --- Alerts ---------------------------------------------------------------
 
 class BatchAlert(BaseModel):
     batch: BatchOut
     reason: str
 
 
-class MeasureAlert(BaseModel):
-    measure: MeasureOut
+class MeasurementAlert(BaseModel):
+    measurement: MeasurementOut
     reason: str
     severity: str
 
 
 class AlertsResponse(BaseModel):
+    """Computed view of the current state (not persisted)."""
     problematic_batches: list[BatchAlert]
-    out_of_range_measures: list[MeasureAlert]
-
-class CountrySettingsOut(BaseModel):
-    slug: str
-    name: str
-    ideal_temperature: float
-    temperature_tolerance: float
-    ideal_humidity: float
-    humidity_tolerance: float
-    shelf_life_days: int
-    manager_email: str
-    alerts_enabled: bool
-
-    model_config = {"from_attributes": True}
+    out_of_range_measurements: list[MeasurementAlert]
 
 
-class CountrySettingsUpdate(BaseModel):
-    """Partial update: only the supplied fields are overwritten.
-
-    Every field is optional and the router applies model_dump(exclude_unset=True):
-    a PATCH that only carries the shelf life does not reset the thresholds to
-    zero.
-    """
-
-    name: Optional[str] = Field(None, min_length=1, max_length=60)
-    ideal_temperature: Optional[float] = Field(None, ge=-50, le=80)
-    temperature_tolerance: Optional[float] = Field(None, gt=0, le=50)
-    ideal_humidity: Optional[float] = Field(None, ge=0, le=100)
-    humidity_tolerance: Optional[float] = Field(None, gt=0, le=50)
-    shelf_life_days: Optional[int] = Field(None, gt=0, le=3650)
-    manager_email: Optional[str] = Field(None, max_length=120, pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
-    alerts_enabled: Optional[bool] = None
-
-class AlertOut(BaseModel):
-    id: str
-    country: str
-    warehouse_id: str
-    batch_id: Optional[str] = None
-    measure_id: Optional[str] = None
+class AlertOut(_Orm):
+    id: int
     type: str
     severity: str
     message: str
-    triggered_at: Optional[datetime] = None
-    emailed_at: Optional[datetime] = None
-    acknowledged_at: Optional[datetime] = None
-    acknowledged_by: Optional[str] = None
-    resolved_at: Optional[datetime] = None
-
-    model_config = {"from_attributes": True}
-
-    @property
-    def status(self) -> str:
-        if self.resolved_at is not None:
-            return "resolved"
-        return "acknowledged" if self.acknowledged_at is not None else "open"
+    start_date: Optional[datetime] = None
+    end_date: Optional[datetime] = None
+    email_sent_date: Optional[datetime] = None
+    ended_by: Optional[str] = None
+    measurement_id: Optional[int] = None
+    measurement: Optional[MeasurementOut] = None
 
 
 class AlertPage(BaseModel):
@@ -132,17 +138,11 @@ class AlertPage(BaseModel):
     offset: int
 
 
-class AcknowledgeIn(BaseModel):
+class AlertEndIn(BaseModel):
     by: Optional[str] = Field(None, max_length=120)
 
 
 class AlertSyncOut(BaseModel):
     opened: int
     updated: int
-    resolved: int
-
-class MeasurePage(BaseModel):
-    items: list[MeasureOut]
-    total: int
-    limit: int
-    offset: int
+    ended: int

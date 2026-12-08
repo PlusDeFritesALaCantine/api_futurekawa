@@ -9,8 +9,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.database import SessionLocal, engine
 from app.migrations import sync_schema
 from app.models import Base
-from app.routers import alerts, batches, measures, parameters
-from app.services import alert_lifecycle, parameters as svc_parameters
+from app.routers import alerts, batches, measurements, reference
+from app.services import alert_lifecycle
 from app.services.notifier import check_and_notify
 
 Base.metadata.create_all(bind=engine)
@@ -20,22 +20,6 @@ logger = logging.getLogger(__name__)
 
 ALERT_CHECK_INTERVAL_SECONDS = int(os.getenv("ALERT_CHECK_INTERVAL_SECONDS", "60"))
 ALERT_LOOP_ENABLED = os.getenv("ALERT_LOOP_ENABLED", "1").lower() not in ("0", "false", "no")
-
-
-def _load_parameters() -> None:
-    """Warms the settings cache from the `countries` table.
-
-    Read-only: nothing is created or written here. Until a country row exists,
-    services/parameters.py falls back to its DEFAULTS constants.
-    """
-    db = SessionLocal()
-    try:
-        loaded = svc_parameters.reload(db)
-        logger.info("Loaded settings for %s countries", len(loaded))
-    except Exception:
-        logger.exception("Could not load the country settings")
-    finally:
-        db.close()
 
 
 def _alert_cycle() -> None:
@@ -65,7 +49,6 @@ async def _alert_check_loop():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    _load_parameters()
     if not ALERT_LOOP_ENABLED:
         logger.info("Alert loop disabled (ALERT_LOOP_ENABLED)")
         yield
@@ -85,9 +68,9 @@ app.add_middleware(
 )
 
 app.include_router(batches.router)
-app.include_router(measures.router)
+app.include_router(measurements.router)
 app.include_router(alerts.router)
-app.include_router(parameters.router)
+app.include_router(reference.router)
 
 
 @app.get("/health")
