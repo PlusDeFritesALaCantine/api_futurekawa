@@ -147,6 +147,7 @@ jobs:
           driver: kubernetes
           driver-opts: |
             namespace=arc-runners
+            limits.memory=2Gi
 
       - name: Build and push image
         uses: docker/build-push-action@v6
