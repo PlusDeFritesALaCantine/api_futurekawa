@@ -7,72 +7,79 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.database import SessionLocal, engine
-from app.migrations import sync_schema
+from app.migrations import synchroniser_schema
 from app.models import Base
-from app.routers import alerts, batches, measures, parameters
-from app.services import alert_lifecycle, parameters as svc_parameters
-from app.services.notifier import check_and_notify
+from app.routers import alertes, lots, mesures, parametres
+from app.services import gestion_alertes
+from app.services import parametres as svc_parametres
+from app.services.notifier import verifier_et_notifier
 
 Base.metadata.create_all(bind=engine)
-sync_schema(engine)
+synchroniser_schema(engine)
 
 logger = logging.getLogger(__name__)
 
 ALERT_CHECK_INTERVAL_SECONDS = int(os.getenv("ALERT_CHECK_INTERVAL_SECONDS", "60"))
+
+# Boucle de fond désactivable. Utile sur un réplica en lecture seule, qui ne doit
+# ni écrire d'alertes ni envoyer d'e-mails, et dans les tests : un ordonnanceur
+# qui démarre en même temps que le client rend les assertions d'envoi d'e-mail
+# dépendantes du hasard d'ordonnancement.
 ALERT_LOOP_ENABLED = os.getenv("ALERT_LOOP_ENABLED", "1").lower() not in ("0", "false", "no")
 
 
-def _load_parameters() -> None:
-    """Warms the settings cache from the `countries` table.
+def _amorcer_parametres() -> None:
+    """Crée les lignes de la table `pays` manquantes, à partir du cahier des charges.
 
-    Read-only: nothing is created or written here. Until a country row exists,
-    services/parameters.py falls back to its DEFAULTS constants.
+    Idempotent : un pays déjà paramétré depuis le site garde ses valeurs.
     """
     db = SessionLocal()
     try:
-        loaded = svc_parameters.reload(db)
-        logger.info("Loaded settings for %s countries", len(loaded))
+        crees = svc_parametres.initialiser(db)
+        if crees:
+            logger.info("Paramétrage initial créé pour %s pays", crees)
     except Exception:
-        logger.exception("Could not load the country settings")
+        logger.exception("Impossible d'amorcer le paramétrage des pays")
     finally:
         db.close()
 
 
-def _alert_cycle() -> None:
-    """A full cycle: align the alerts table, then notify.
+def _cycle_alertes() -> None:
+    """Un tour complet : aligner la table des alertes, puis notifier.
 
-    The synchronisation is done for every country, including those with e-mails
-    disabled: turning notifications off must not blind the site's Alerts page.
+    La synchronisation est faite pour tous les pays, y compris ceux dont les
+    e-mails sont désactivés : couper les notifications ne doit pas aveugler la
+    page Alertes du site.
     """
     db = SessionLocal()
     try:
-        alert_lifecycle.sync(db)
+        gestion_alertes.synchroniser(db)
     except Exception:
-        logger.exception("Error during alert synchronisation")
+        logger.exception("Erreur durant la synchronisation des alertes")
     finally:
         db.close()
-    check_and_notify()
+    verifier_et_notifier()
 
 
-async def _alert_check_loop():
+async def _boucle_verification_alertes():
     while True:
         try:
-            await asyncio.to_thread(_alert_cycle)
+            await asyncio.to_thread(_cycle_alertes)
         except Exception:
-            logger.exception("Error during the periodic alert check")
+            logger.exception("Erreur durant la vérification périodique des alertes")
         await asyncio.sleep(ALERT_CHECK_INTERVAL_SECONDS)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    _load_parameters()
+    _amorcer_parametres()
     if not ALERT_LOOP_ENABLED:
-        logger.info("Alert loop disabled (ALERT_LOOP_ENABLED)")
+        logger.info("Boucle d'alertes désactivée (ALERT_LOOP_ENABLED)")
         yield
         return
-    task = asyncio.create_task(_alert_check_loop())
+    tache = asyncio.create_task(_boucle_verification_alertes())
     yield
-    task.cancel()
+    tache.cancel()
 
 
 app = FastAPI(title="FutureKawa API", version="1.1.0", lifespan=lifespan)
@@ -84,10 +91,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-app.include_router(batches.router)
-app.include_router(measures.router)
-app.include_router(alerts.router)
-app.include_router(parameters.router)
+app.include_router(lots.router)
+app.include_router(mesures.router)
+app.include_router(alertes.router)
+app.include_router(parametres.router)
 
 
 @app.get("/health")

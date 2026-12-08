@@ -3,146 +3,144 @@ from typing import Optional
 from pydantic import BaseModel, Field
 
 
-class BatchCreate(BaseModel):
+class LotCreate(BaseModel):
     id: str
-    country: str
-    farm: str
-    warehouse_id: str
-    storage_date: date
+    pays: str
+    exploitation: str
+    entrepot_id: str
+    date_stockage: date
 
 
-class BatchUpdate(BaseModel):
-    """Partial update of a batch. Used by downstream synchronisation from Odoo
-    and by the head office. `status` is deliberately not editable: it is
-    recomputed from the storage date and the shelf life of the country."""
+class LotUpdate(BaseModel):
+    """Mise à jour partielle d'un lot. Utilisée par la synchronisation descendante
+    depuis Odoo et par le siège. `statut` n'est volontairement pas modifiable :
+    il est recalculé à partir de la date de stockage et de la péremption du pays."""
 
-    country: Optional[str] = Field(None, min_length=1, max_length=50)
-    farm: Optional[str] = Field(None, min_length=1, max_length=100)
-    warehouse_id: Optional[str] = Field(None, min_length=1, max_length=50)
-    storage_date: Optional[date] = None
+    pays: Optional[str] = Field(None, min_length=1, max_length=50)
+    exploitation: Optional[str] = Field(None, min_length=1, max_length=100)
+    entrepot_id: Optional[str] = Field(None, min_length=1, max_length=50)
+    date_stockage: Optional[date] = None
 
 
-class BatchOut(BaseModel):
+class LotOut(BaseModel):
     id: str
-    country: str
-    farm: str
-    warehouse_id: str
-    storage_date: date
-    status: str
+    pays: str
+    exploitation: str
+    entrepot_id: str
+    date_stockage: date
+    statut: str
 
     model_config = {"from_attributes": True}
 
 
-class MeasureCreate(BaseModel):
+class MesureCreate(BaseModel):
     id: str
-    warehouse_id: str
+    entrepot_id: str
     temperature: float
     humidity: float
-    batch_id: Optional[str] = None
+    lot_id: Optional[str] = None
 
 
-
-class MeasureOut(BaseModel):
+class MesureOut(BaseModel):
     id: str
-    warehouse_id: str
+    entrepot_id: str
     temperature: float
     humidity: float
     timestamp: datetime
-    batch_id: Optional[str] = None
+    lot_id: Optional[str] = None
     
-    batch: Optional[BatchOut] = None
+    lot: Optional[LotOut] = None
 
     model_config = {"from_attributes": True}
 
 
-class BatchAlert(BaseModel):
-    batch: BatchOut
-    reason: str
+class AlerteLot(BaseModel):
+    lot: LotOut
+    raison: str
 
 
-class MeasureAlert(BaseModel):
-    measure: MeasureOut
-    reason: str
-    severity: str
+class AlerteMesure(BaseModel):
+    mesure: MesureOut
+    raison: str
+    severite: str
 
 
-class AlertsResponse(BaseModel):
-    problematic_batches: list[BatchAlert]
-    out_of_range_measures: list[MeasureAlert]
+class AlertesResponse(BaseModel):
+    lots_problematiques: list[AlerteLot]
+    mesures_hors_seuil: list[AlerteMesure]
 
-class CountrySettingsOut(BaseModel):
+class ParametresPaysOut(BaseModel):
     slug: str
-    name: str
-    ideal_temperature: float
+    nom: str
+    temperature_ideale: float
     temperature_tolerance: float
-    ideal_humidity: float
-    humidity_tolerance: float
-    shelf_life_days: int
-    manager_email: str
-    alerts_enabled: bool
+    humidite_ideale: float
+    humidite_tolerance: float
+    peremption_jours: int
+    email_responsable: str
+    alertes_actives: bool
 
     model_config = {"from_attributes": True}
 
 
-class CountrySettingsUpdate(BaseModel):
-    """Partial update: only the supplied fields are overwritten.
+class ParametresPaysUpdate(BaseModel):
+    """Mise à jour partielle : seuls les champs fournis sont écrasés.
 
-    Every field is optional and the router applies model_dump(exclude_unset=True):
-    a PATCH that only carries the shelf life does not reset the thresholds to
-    zero.
+    Tous les champs sont optionnels et le routeur applique model_dump(exclude_unset=True) :
+    un PATCH qui ne porte que la péremption ne remet pas les seuils à zéro.
     """
 
-    name: Optional[str] = Field(None, min_length=1, max_length=60)
-    ideal_temperature: Optional[float] = Field(None, ge=-50, le=80)
+    nom: Optional[str] = Field(None, min_length=1, max_length=60)
+    temperature_ideale: Optional[float] = Field(None, ge=-50, le=80)
     temperature_tolerance: Optional[float] = Field(None, gt=0, le=50)
-    ideal_humidity: Optional[float] = Field(None, ge=0, le=100)
-    humidity_tolerance: Optional[float] = Field(None, gt=0, le=50)
-    shelf_life_days: Optional[int] = Field(None, gt=0, le=3650)
-    manager_email: Optional[str] = Field(None, max_length=120, pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
-    alerts_enabled: Optional[bool] = None
+    humidite_ideale: Optional[float] = Field(None, ge=0, le=100)
+    humidite_tolerance: Optional[float] = Field(None, gt=0, le=50)
+    peremption_jours: Optional[int] = Field(None, gt=0, le=3650)
+    email_responsable: Optional[str] = Field(None, max_length=120, pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+    alertes_actives: Optional[bool] = None
 
-class AlertOut(BaseModel):
+class AlerteOut(BaseModel):
     id: str
-    country: str
-    warehouse_id: str
-    batch_id: Optional[str] = None
-    measure_id: Optional[str] = None
+    pays: str
+    entrepot_id: str
+    lot_id: Optional[str] = None
+    mesure_id: Optional[str] = None
     type: str
-    severity: str
+    severite: str
     message: str
-    triggered_at: Optional[datetime] = None
-    emailed_at: Optional[datetime] = None
-    acknowledged_at: Optional[datetime] = None
-    acknowledged_by: Optional[str] = None
-    resolved_at: Optional[datetime] = None
+    declenchee_le: Optional[datetime] = None
+    email_envoye_le: Optional[datetime] = None
+    acquittee_le: Optional[datetime] = None
+    acquittee_par: Optional[str] = None
+    resolue_le: Optional[datetime] = None
 
     model_config = {"from_attributes": True}
 
     @property
-    def status(self) -> str:
-        if self.resolved_at is not None:
-            return "resolved"
-        return "acknowledged" if self.acknowledged_at is not None else "open"
+    def statut(self) -> str:
+        if self.resolue_le is not None:
+            return "resolue"
+        return "acquittee" if self.acquittee_le is not None else "ouverte"
 
 
-class AlertPage(BaseModel):
-    items: list[AlertOut]
+class PageAlertes(BaseModel):
+    items: list[AlerteOut]
     total: int
     limit: int
     offset: int
 
 
-class AcknowledgeIn(BaseModel):
-    by: Optional[str] = Field(None, max_length=120)
+class AcquittementIn(BaseModel):
+    par: Optional[str] = Field(None, max_length=120)
 
 
-class AlertSyncOut(BaseModel):
-    opened: int
-    updated: int
-    resolved: int
+class SynchroAlertesOut(BaseModel):
+    ouvertures: int
+    mises_a_jour: int
+    resolutions: int
 
-class MeasurePage(BaseModel):
-    items: list[MeasureOut]
+class PageMesures(BaseModel):
+    items: list[MesureOut]
     total: int
     limit: int
     offset: int

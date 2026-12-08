@@ -26,14 +26,14 @@ spec:
               value: "8001"
             
             - name: DATABASE_URL
-              value: "postgresql://futurekawa:futurekawa@postgres-service:5432/futurekawa"
+              value: "postgresql+psycopg2://futurekawa:futurekawa@postgres-service:5432/futurekawa"
 
             - name: SMTP_HOST
               value: "mailpit-service"
             - name: SMTP_PORT
               value: "1025"
-            - name: BRAZIL_MANAGER_EMAIL
-              value: "manager@futurekawa.local"
+            - name: BRESIL_MANAGER_EMAIL
+              value: "responsable@futurekawa.local"
           resources:
             limits:
               cpu: "500m"
