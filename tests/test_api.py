@@ -23,10 +23,11 @@ def test_reference_lists_filter_by_parent(client, world):
 # --- Batches ---------------------------------------------------------------
 
 def test_create_batch_returns_nested_objects(client, world):
-    r = client.post("/batches", json={"storage_date": days_ago(5).isoformat(), "warehouse_id": 1, "farm_id": 1})
+    r = client.post("/batches", json={"code": " LOT-BR-002 ", "storage_date": days_ago(5).isoformat(), "warehouse_id": 1, "farm_id": 1})
     assert r.status_code == 201
     body = r.json()
     assert isinstance(body["id"], int)
+    assert body["code"] == "LOT-BR-002"
     assert body["status"] == "ok"
     assert body["warehouse"]["country_id"] == 1
     assert body["farm"]["name"] == "Fazenda"
@@ -34,10 +35,17 @@ def test_create_batch_returns_nested_objects(client, world):
 
 def test_create_batch_rejects_bad_references(client, world):
     date = days_ago(5).isoformat()
-    assert client.post("/batches", json={"storage_date": date, "warehouse_id": 9, "farm_id": 1}).status_code == 422
-    assert client.post("/batches", json={"storage_date": date, "warehouse_id": 1, "farm_id": 9}).status_code == 422
+    assert client.post("/batches", json={"code": "LOT-X", "storage_date": date, "warehouse_id": 9, "farm_id": 1}).status_code == 422
+    assert client.post("/batches", json={"code": "LOT-X", "storage_date": date, "warehouse_id": 1, "farm_id": 9}).status_code == 422
     # Brazilian warehouse + Ecuadorian farm
-    assert client.post("/batches", json={"storage_date": date, "warehouse_id": 1, "farm_id": 2}).status_code == 422
+    assert client.post("/batches", json={"code": "LOT-X", "storage_date": date, "warehouse_id": 1, "farm_id": 2}).status_code == 422
+
+
+def test_create_batch_rejects_duplicate_code(client, db, world):
+    add_batch(db, code="LOT-BR-001")
+    r = client.post("/batches", json={"code": "LOT-BR-001", "storage_date": days_ago(5).isoformat(), "warehouse_id": 1, "farm_id": 1})
+    assert r.status_code == 409
+    assert client.post("/batches", json={"code": "", "storage_date": days_ago(5).isoformat(), "warehouse_id": 1, "farm_id": 1}).status_code == 422
 
 
 def test_batch_status_expires_after_365_days(client, db, world):

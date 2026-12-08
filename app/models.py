@@ -74,6 +74,7 @@ class Batch(Base):
     __tablename__ = "batch"
 
     id = _pk()
+    code = Column(String(20), nullable=False, unique=True)  # business name, e.g. LOT-BR-001
     storage_date = Column(DateTime(timezone=True), nullable=False)
     status = Column(String(20), default="ok", server_default="ok")
     warehouse_id = Column(Integer, _fk("warehouse.id"))

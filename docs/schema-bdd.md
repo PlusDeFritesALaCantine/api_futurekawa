@@ -45,6 +45,7 @@ erDiagram
     }
     batch {
         int id PK
+        varchar20 code UK "ex. LOT-BR-001"
         timestamptz storage_date
         varchar20 status "ok | expired"
         int warehouse_id FK
@@ -79,7 +80,7 @@ erDiagram
 | warehouse | 3 | 1 par pays (anciens `entrepot-bresil-1`…), `address` vide |
 | farm | 3 | Fazenda Santa Ines, Zaruma exploitation, Salento exploitation |
 | sensor | 3 | 1 par entrepôt, `mqtt_topic` = topic réel du capteur |
-| batch | 3 | ex-`LOT-BR-001` → 1, `LOT-EQ-001` → 2, `LOT-CB-001` → 3 |
+| batch | 3 | `LOT-BR-001` (id 1), `LOT-EQ-001` (id 2), `LOT-CB-001` (id 3) — `code` remis le 08/12 (`sql/2026-12-08_add_batch_code.sql`), saisi à la création du lot, unique |
 | measurement | 4 755 | `sensor_id` toujours renseigné, `batch_id` hérité de l'ancien schéma |
 | alert | 5 | les alertes ouvertes au moment de la migration |
 
@@ -103,7 +104,8 @@ front n'utilisent que `country.id`. Renommer un pays ne change que l'affichage.
 
 | Champ Odoo `stock.lot` | Valeur FutureKawa |
 |---|---|
-| `name`, `x_futurekawa_lot_id` | `<country.id>:<batch.id>`, ex. `1:1` |
+| `name` | `batch.code`, ex. `LOT-BR-001` (affichage) |
+| `x_futurekawa_lot_id` | `<country.id>:<batch.id>`, ex. `1:1` (clé de correspondance) |
 | `x_futurekawa_pays` | `country.name` (affichage seulement) |
 | `x_futurekawa_exploitation` | `farm.name` |
 | `x_futurekawa_entrepot_id` | `batch.warehouse_id` |

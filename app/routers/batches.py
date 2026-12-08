@@ -38,6 +38,9 @@ def _out(batch: Batch) -> Batch:
 @router.post("", response_model=BatchOut, status_code=201)
 def create_batch(body: BatchCreate, db: Session = Depends(get_db)):
     fields = body.model_dump()
+    fields["code"] = fields["code"].strip()
+    if db.query(Batch.id).filter(Batch.code == fields["code"]).first():
+        raise HTTPException(status_code=409, detail=f"Batch {fields['code']} already exists")
     _check_refs(db, fields)
     batch = Batch(**fields, status=compute_batch_status(body.storage_date))
     db.add(batch)

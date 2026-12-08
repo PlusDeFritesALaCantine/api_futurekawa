@@ -66,8 +66,9 @@ def world(db):
     return {"brazil": brazil, "ecuador": ecuador}
 
 
-def add_batch(db, warehouse_id=1, farm_id=1, age_days=10) -> Batch:
-    batch = Batch(storage_date=days_ago(age_days), warehouse_id=warehouse_id, farm_id=farm_id)
+def add_batch(db, warehouse_id=1, farm_id=1, age_days=10, code=None) -> Batch:
+    code = code or f"LOT-T-{db.query(Batch).count() + 1:03d}"
+    batch = Batch(code=code, storage_date=days_ago(age_days), warehouse_id=warehouse_id, farm_id=farm_id)
     db.add(batch)
     db.commit()
     return batch

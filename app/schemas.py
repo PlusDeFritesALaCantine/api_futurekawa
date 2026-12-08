@@ -57,6 +57,7 @@ class SensorOut(_Orm):
 # --- Batches --------------------------------------------------------------
 
 class BatchCreate(BaseModel):
+    code: str = Field(min_length=1, max_length=20, pattern=r"\S")
     storage_date: datetime
     warehouse_id: int
     farm_id: int
@@ -72,6 +73,7 @@ class BatchUpdate(BaseModel):
 
 class BatchOut(_Orm):
     id: int
+    code: str
     storage_date: datetime
     status: str
     warehouse_id: Optional[int] = None
