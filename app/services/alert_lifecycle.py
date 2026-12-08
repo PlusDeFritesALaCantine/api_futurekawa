@@ -1,206 +1,138 @@
-"""Lifecycle of persisted alerts: opening, acknowledgement, resolution.
+"""Lifecycle of persisted alerts: opening, update, end.
 
-The anomaly computation stays in services/alerts.py (pure functions, testable
-without a database). This module bridges that computation, redone on every cycle,
-and the `alerts` table that keeps a trace:
+    current computed state  ->  sync()  ->  alert table
 
-  current computed state  ->  sync()  ->  alerts table
+sync() is idempotent: an anomaly without an open alert opens one, an open alert
+whose anomaly is still there is updated, an open alert whose anomaly is gone is
+ended (end_date). "Open" means end_date IS NULL.
 
-`sync()` is idempotent. On each call it compares the observed anomalies to the
-open alerts in the database:
-
-  - anomaly present, no open alert  -> opening
-  - anomaly present, alert already open -> update (severity, message)
-  - open alert, anomaly gone        -> automatic resolution
-
-The uniqueness of an open alert is guaranteed by the partial unique index on
-`dedup_key` (cf. models.Alert), not by an in-memory structure: two processes, or
-a restart mid-cycle, cannot create a duplicate.
-
-Acknowledging is not resolving. A human acknowledges from the site to say "I'm
-on it"; the alert stays open and keeps being counted as long as the physical
-anomaly is still present in the readings.
+The schema has no dedup column and no country/batch column on `alert`, so an
+alert is identified in code:
+  - measurement anomaly: (type, sensor of its measurement)
+  - expiration:          ("expiration", batch id parsed from "Batch #<id>" in the message)
+Without a unique index, two concurrent sync() runs could open a duplicate; only
+the API's single periodic loop calls it.
 """
-
 from __future__ import annotations
 
-import logging
-import uuid
+import re
 from datetime import datetime, timezone
 
-from sqlalchemy.exc import IntegrityError
-
-from app.models import Alert
+from app.models import Alert, Batch
 from app.services.alerts import compute_alerts
 
-logger = logging.getLogger(__name__)
-
-STATUSES = ("open", "acknowledged", "resolved")
+_BATCH_REF = re.compile(r"^Batch #(\d+)\b")
 
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def measure_key(alert_type: str, warehouse_id: str) -> str:
-    return f"{alert_type}:{warehouse_id}"
+def batch_id_of(alert: Alert) -> int | None:
+    match = _BATCH_REF.match(alert.message or "")
+    return int(match.group(1)) if match else None
 
 
-def expiration_key(warehouse_id: str, batch_id: str) -> str:
-    return f"expiration:{warehouse_id}:{batch_id}"
+def key_of(alert: Alert) -> tuple | None:
+    if alert.type == "expiration":
+        batch_id = batch_id_of(alert)
+        return ("expiration", batch_id) if batch_id is not None else None
+    if alert.measurement is not None:
+        return (alert.type, alert.measurement.sensor_id)
+    return None
 
 
-def _expected(db, country: str | None) -> dict[str, dict]:
-    """The alerts that *should* be open given the current state.
+def country_id_of(db, alert: Alert) -> int | None:
+    """Country of an alert: measurement -> sensor -> warehouse, or the batch's
+    warehouse for an expiration alert."""
+    if alert.measurement is not None and alert.measurement.sensor is not None:
+        warehouse = alert.measurement.sensor.warehouse
+        return warehouse.country_id if warehouse else None
+    batch_id = batch_id_of(alert)
+    if batch_id is not None:
+        batch = db.get(Batch, batch_id)
+        if batch is not None and batch.warehouse is not None:
+            return batch.warehouse.country_id
+    return None
 
-    One entry per (anomaly, warehouse) pair: a warehouse whose temperature and
-    humidity both drift produces two distinct alerts, so that one can be resolved
-    without closing the other.
-    """
-    from app.services.alerts import evaluate_measure
 
-    problematic_batches, _ = compute_alerts(db, country)
-    expected: dict[str, dict] = {}
-
+def _expected(db, country_id: int | None) -> dict[tuple, dict]:
+    problematic_batches, out_of_range = compute_alerts(db, country_id)
+    expected: dict[tuple, dict] = {}
     for batch, reason in problematic_batches:
-        key = expiration_key(batch.warehouse_id, batch.id)
-        expected[key] = {
-            "dedup_key": key,
-            "country": batch.country,
-            "warehouse_id": batch.warehouse_id,
-            "batch_id": batch.id,
-            "measure_id": None,
-            "type": "expiration",
-            "severity": "critical",
-            "message": reason[:255],
+        expected[("expiration", batch.id)] = {
+            "type": "expiration", "severity": "critical", "message": reason[:255], "measurement_id": None,
         }
-
-    from app.models import Batch
-    from app.services.alerts import latest_measures_per_warehouse
-
-    all_batches = db.query(Batch).all()
-    country_by_warehouse = {b.warehouse_id: b.country for b in all_batches}
-    warehouses = (
-        {b.warehouse_id for b in all_batches if b.country == country} if country else None
-    )
-
-    for measure in latest_measures_per_warehouse(db, warehouses):
-        measure_country = country_by_warehouse.get(measure.warehouse_id)
-        if measure_country is None:
-            # Warehouse with no attached batch (sensor sessions): no known
-            # country, we don't guess — the anomaly stays visible in the
-            # computed /alerts.
-            continue
-        for anomaly in evaluate_measure(measure.temperature, measure.humidity, measure_country):
-            key = measure_key(anomaly["type"], measure.warehouse_id)
-            expected[key] = {
-                "dedup_key": key,
-                "country": measure_country,
-                "warehouse_id": measure.warehouse_id,
-                "batch_id": None,
-                "measure_id": measure.id,
+    for measurement, _reason, _severity, anomalies in out_of_range:
+        for anomaly in anomalies:
+            expected[(anomaly["type"], measurement.sensor_id)] = {
                 "type": anomaly["type"],
                 "severity": "critical" if anomaly["tier"] == "critical" else "low",
                 "message": anomaly["reason"][:255],
+                "measurement_id": measurement.id,
             }
-
     return expected
 
 
-def sync(db, country: str | None = None) -> dict[str, int]:
-    """Aligns the `alerts` table with the current state. Returns a report."""
-    expected = _expected(db, country)
+def open_alerts(db, country_id: int | None = None) -> list[Alert]:
+    rows = db.query(Alert).filter(Alert.end_date.is_(None)).all()
+    if country_id is None:
+        return rows
+    return [a for a in rows if country_id_of(db, a) == country_id]
 
-    q = db.query(Alert).filter(Alert.resolved_at.is_(None))
-    if country:
-        q = q.filter(Alert.country == country)
-    open_alerts = {a.dedup_key: a for a in q.all()}
 
-    opened = updated = resolved = 0
+def sync(db, country_id: int | None = None) -> dict[str, int]:
+    expected = _expected(db, country_id)
+    existing = {}
+    for alert in open_alerts(db, country_id):
+        key = key_of(alert)
+        if key is not None:
+            existing.setdefault(key, alert)
 
+    opened = updated = ended = 0
     for key, fields in expected.items():
-        existing = open_alerts.get(key)
-        if existing is None:
-            db.add(Alert(id=str(uuid.uuid4()), triggered_at=_now(), **fields))
+        alert = existing.get(key)
+        if alert is None:
+            db.add(Alert(start_date=_now(), **fields))
             opened += 1
-            continue
-        if (
-            existing.severity != fields["severity"]
-            or existing.message != fields["message"]
-            or existing.measure_id != fields["measure_id"]
+        elif (alert.severity, alert.message, alert.measurement_id) != (
+            fields["severity"], fields["message"], fields["measurement_id"]
         ):
-            existing.severity = fields["severity"]
-            existing.message = fields["message"]
-            existing.measure_id = fields["measure_id"]
+            alert.severity = fields["severity"]
+            alert.message = fields["message"]
+            alert.measurement_id = fields["measurement_id"]
             updated += 1
-
-    for key, alert in open_alerts.items():
+    for key, alert in existing.items():
         if key not in expected:
-            alert.resolved_at = _now()
-            resolved += 1
-
-    try:
-        db.commit()
-    except IntegrityError:
-        # Race with another process on the partial unique index: the alert was
-        # already opened next to it, there is nothing to repair.
-        db.rollback()
-        logger.info("Concurrent alert sync, cycle skipped")
-        return {"opened": 0, "updated": 0, "resolved": 0}
-
-    return {
-        "opened": opened,
-        "updated": updated,
-        "resolved": resolved,
-    }
-
-
-def list_alerts(
-    db,
-    country: str | None = None,
-    status: str | None = None,
-    limit: int = 100,
-    offset: int = 0,
-) -> tuple[list[Alert], int]:
-    q = db.query(Alert)
-    if country:
-        q = q.filter(Alert.country == country)
-    if status == "open":
-        q = q.filter(Alert.resolved_at.is_(None), Alert.acknowledged_at.is_(None))
-    elif status == "acknowledged":
-        q = q.filter(Alert.resolved_at.is_(None), Alert.acknowledged_at.isnot(None))
-    elif status == "resolved":
-        q = q.filter(Alert.resolved_at.isnot(None))
-
-    total = q.count()
-    rows = (
-        q.order_by(Alert.triggered_at.desc()).offset(offset).limit(limit).all()
-    )
-    return rows, total
-
-
-def acknowledge(db, alert_id: str, by: str | None = None) -> Alert | None:
-    alert = db.get(Alert, alert_id)
-    if alert is None or alert.resolved_at is not None:
-        return None
-    alert.acknowledged_at = _now()
-    alert.acknowledged_by = by
+            alert.end_date = _now()
+            alert.ended_by = "system"
+            ended += 1
     db.commit()
-    db.refresh(alert)
-    return alert
+    return {"opened": opened, "updated": updated, "ended": ended}
 
 
-def resolve(db, alert_id: str) -> Alert | None:
-    """Manual resolution from the site.
+def list_alerts(db, country_id=None, status=None, limit=100, offset=0) -> tuple[list[Alert], int]:
+    q = db.query(Alert)
+    if status == "open":
+        q = q.filter(Alert.end_date.is_(None))
+    elif status == "ended":
+        q = q.filter(Alert.end_date.isnot(None))
+    rows = q.order_by(Alert.start_date.desc(), Alert.id.desc()).all()
+    if country_id is not None:
+        # shortcut: country is derived per row in Python (no country column on alert);
+        # fine for hundreds of alerts, move to a SQL join if the table grows large.
+        rows = [a for a in rows if country_id_of(db, a) == country_id]
+    return rows[offset:offset + limit], len(rows)
 
-    If the anomaly is still present in the readings, the next synchronisation
-    cycle will reopen an alert: this is intentional, the database must not claim
-    a warehouse is fine because someone clicked.
-    """
+
+def end(db, alert_id: int, by: str | None = None) -> Alert | None:
+    """Manual end from the site. If the anomaly persists, the next cycle opens
+    a new alert: clicking does not make a warehouse fine."""
     alert = db.get(Alert, alert_id)
-    if alert is None or alert.resolved_at is not None:
+    if alert is None or alert.end_date is not None:
         return None
-    alert.resolved_at = _now()
+    alert.end_date = _now()
+    alert.ended_by = by
     db.commit()
     db.refresh(alert)
     return alert
@@ -209,23 +141,10 @@ def resolve(db, alert_id: str) -> Alert | None:
 def mark_emailed(db, alerts: list[Alert]) -> None:
     timestamp = _now()
     for alert in alerts:
-        alert.emailed_at = timestamp
+        alert.email_sent_date = timestamp
     db.commit()
 
 
-def alerts_pending_email(db, country: str) -> list[Alert]:
-    """Open alerts for which no e-mail has been sent yet.
-
-    This is what replaces the in-memory `_last_summary_sent` dict: e-mail
-    deduplication is now carried by a column, so it survives an API restart.
-    """
-    return (
-        db.query(Alert)
-        .filter(
-            Alert.country == country,
-            Alert.resolved_at.is_(None),
-            Alert.emailed_at.is_(None),
-        )
-        .order_by(Alert.triggered_at.asc())
-        .all()
-    )
+def alerts_pending_email(db, country_id: int) -> list[Alert]:
+    """Open alerts of a country whose e-mail has not been sent yet."""
+    return [a for a in open_alerts(db, country_id) if a.email_sent_date is None]

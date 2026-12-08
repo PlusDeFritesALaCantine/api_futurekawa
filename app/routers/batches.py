@@ -1,90 +1,90 @@
 from typing import Optional
+
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
+
 from app.database import get_db
-from app.models import Batch, Measure
-from app.schemas import BatchCreate, BatchOut, BatchUpdate, MeasureOut
-from app.services.alerts import compute_batch_status
+from app.models import Batch, Farm, Measurement, Warehouse
+from app.schemas import BatchCreate, BatchOut, BatchUpdate, MeasurementOut
+from app.services.alerts import batches_of_country, compute_batch_status
 
 router = APIRouter(prefix="/batches", tags=["batches"])
 
 
+def _get(db: Session, batch_id: int) -> Batch:
+    batch = db.get(Batch, batch_id)
+    if batch is None:
+        raise HTTPException(status_code=404, detail="Batch not found")
+    return batch
+
+
+def _check_refs(db: Session, fields: dict) -> None:
+    """A batch's warehouse and farm must exist and be in the same country."""
+    warehouse = db.get(Warehouse, fields["warehouse_id"]) if fields.get("warehouse_id") is not None else None
+    farm = db.get(Farm, fields["farm_id"]) if fields.get("farm_id") is not None else None
+    if "warehouse_id" in fields and warehouse is None:
+        raise HTTPException(status_code=422, detail="Unknown warehouse")
+    if "farm_id" in fields and farm is None:
+        raise HTTPException(status_code=422, detail="Unknown farm")
+    if warehouse and farm and warehouse.country_id != farm.country_id:
+        raise HTTPException(status_code=422, detail="Warehouse and farm are in different countries")
+
+
+def _out(batch: Batch) -> Batch:
+    batch.status = compute_batch_status(batch.storage_date)
+    return batch
+
+
 @router.post("", response_model=BatchOut, status_code=201)
-def create_batch(batch: BatchCreate, db: Session = Depends(get_db)):
-    if db.get(Batch, batch.id):
-        raise HTTPException(status_code=409, detail="Batch already exists")
-    db_batch = Batch(**batch.model_dump())
-    db_batch.status = compute_batch_status(batch.storage_date, batch.country)
-    db.add(db_batch)
+def create_batch(body: BatchCreate, db: Session = Depends(get_db)):
+    fields = body.model_dump()
+    _check_refs(db, fields)
+    batch = Batch(**fields, status=compute_batch_status(body.storage_date))
+    db.add(batch)
     db.commit()
-    db.refresh(db_batch)
-    return _enrich(db_batch)
+    db.refresh(batch)
+    return batch
 
 
 @router.get("", response_model=list[BatchOut])
-def list_batches(country: Optional[str] = Query(None), db: Session = Depends(get_db)):
-    q = db.query(Batch)
-    if country:
-        q = q.filter(Batch.country == country)
-    batches = q.order_by(Batch.storage_date.asc()).all()
-    return [_enrich(b) for b in batches]
-
+def list_batches(country_id: Optional[int] = Query(None), db: Session = Depends(get_db)):
+    batches = batches_of_country(db, country_id).order_by(Batch.storage_date.asc(), Batch.id).all()
+    return [_out(b) for b in batches]
 
 
 @router.get("/{batch_id}", response_model=BatchOut)
-def get_batch(batch_id: str, db: Session = Depends(get_db)):
-    batch = db.get(Batch, batch_id)
-    if not batch:
-        raise HTTPException(status_code=404, detail="Batch not found")
-    return _enrich(batch)
+def get_batch(batch_id: int, db: Session = Depends(get_db)):
+    return _out(_get(db, batch_id))
 
 
-@router.get("/{batch_id}/measures", response_model=list[MeasureOut])
-def list_batch_measures(batch_id: str, db: Session = Depends(get_db)):
-    """Returns the full history of the measurements recorded for a specific batch."""
-    batch = db.get(Batch, batch_id)
-    if not batch:
-        raise HTTPException(status_code=404, detail="Batch not found")
-    if not batch.measures:
-        raise HTTPException(status_code=404, detail="No measures found for this batch")
-    return batch.measures
+@router.get("/{batch_id}/measurements", response_model=list[MeasurementOut])
+def list_batch_measurements(batch_id: int, db: Session = Depends(get_db)):
+    _get(db, batch_id)
+    return (
+        db.query(Measurement).filter(Measurement.batch_id == batch_id)
+        .order_by(Measurement.timestamp.desc()).all()
+    )
 
 
 @router.patch("/{batch_id}", response_model=BatchOut)
-def update_batch(batch_id: str, update: BatchUpdate, db: Session = Depends(get_db)):
-    """Partial update: only the supplied fields are overwritten.
-
-    `exclude_unset=True` is what guarantees the merge — a PATCH that only carries
-    the storage date must not blank out the farm.
-    """
-    batch = db.get(Batch, batch_id)
-    if not batch:
-        raise HTTPException(status_code=404, detail="Batch not found")
-
+def update_batch(batch_id: int, update: BatchUpdate, db: Session = Depends(get_db)):
+    batch = _get(db, batch_id)
     fields = update.model_dump(exclude_unset=True)
     if not fields:
         raise HTTPException(status_code=400, detail="No field to modify")
-
+    _check_refs(db, {"warehouse_id": batch.warehouse_id, "farm_id": batch.farm_id, **fields})
     for key, value in fields.items():
         setattr(batch, key, value)
-
+    batch.status = compute_batch_status(batch.storage_date)
     db.commit()
     db.refresh(batch)
-    return _enrich(batch)
-
+    return batch
 
 
 @router.delete("/{batch_id}", status_code=204)
-def delete_batch(batch_id: str, db: Session = Depends(get_db)):
-    batch = db.get(Batch, batch_id)
-    if not batch:
-        raise HTTPException(status_code=404, detail="Batch not found")
+def delete_batch(batch_id: int, db: Session = Depends(get_db)):
+    batch = _get(db, batch_id)
+    # Measurements keep existing (they belong to the sensor), only unlinked.
+    db.query(Measurement).filter(Measurement.batch_id == batch_id).update({"batch_id": None})
     db.delete(batch)
     db.commit()
-
-
-def _enrich(batch: Batch) -> BatchOut:
-    # Shelf life is configured per country: a Colombian batch is not judged
-    # against Brazil's duration.
-    batch.status = compute_batch_status(batch.storage_date, batch.country)
-    return BatchOut.model_validate(batch)

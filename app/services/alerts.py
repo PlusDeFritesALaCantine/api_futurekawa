@@ -1,191 +1,151 @@
 """Business evaluation rules: measurement quality and batch shelf life.
 
-The thresholds and the shelf life duration are no longer constants: they come
-from the `countries` table via services/parameters.py, and are editable from the
-site. The functions keep their signature — `country` stays a plain slug — so
-they remain testable without a database: outside a database context,
-parameters.get() falls back to the values from the specification.
+Thresholds come from the `country` row (ideal value ± threshold). The schema has
+no per-country shelf life, so it is a constant here.
 """
+from datetime import datetime, timezone
 
-from datetime import date
+from sqlalchemy import func
 
-from app.services.parameters import DEFAULT_COUNTRY, get as _params
+from app.models import Batch, Country, Measurement, Sensor, Warehouse
 
-# Measurement quality scale, from best to worst. The boundary between "fair"
-# and "low" is the configured tolerance: beyond it, the measurement is out of
-# range. Only the "low" and "critical" tiers raise an alert
-# (Alerts page + e-mail) — cf. evaluate_measure().
+SHELF_LIFE_DAYS = 365
+
+# Quality scale, best to worst. Beyond the threshold the measurement is out of
+# range; only "low" and "critical" raise an alert (Alerts page + e-mail).
 QUALITY_ORDER = ["excellent", "good", "fair", "low", "critical"]
 ALERTING_TIERS = {"low", "critical"}
-
-# Beyond this multiple of the tolerance, the deviation goes from "low" to "critical".
+# Beyond this multiple of the threshold, the deviation goes from "low" to "critical".
 CRITICAL_MULTIPLIER = 2.0
 
-# Metric -> (label, unit, threshold attribute name in CountrySettings)
-_METRICS = (
-    ("temperature", "°C", "temperature"),
-    ("humidity", "%", "humidity"),
-)
+_METRICS = (("temperature", "°C"), ("humidity", "%"))
 
 
-def compute_batch_status(storage_date: date, country: str = DEFAULT_COUNTRY) -> str:
-    if (date.today() - storage_date).days > _params(country).shelf_life_days:
-        return "expired"
-    return "compliant"
+def _aware(dt: datetime) -> datetime:
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
-def _classify(deviation_abs: float, tolerance: float) -> str:
-    if deviation_abs <= tolerance * 0.25:
+def batch_age_days(storage_date: datetime) -> int:
+    return (datetime.now(timezone.utc) - _aware(storage_date)).days
+
+
+def compute_batch_status(storage_date: datetime) -> str:
+    return "expired" if batch_age_days(storage_date) > SHELF_LIFE_DAYS else "ok"
+
+
+def expiration_reason(batch: Batch) -> str:
+    """The message of an expiration alert. It starts with "Batch #<id>": the
+    alert table has no batch column, so that prefix is how an open expiration
+    alert is matched back to its batch (cf. alert_lifecycle.batch_id_of)."""
+    age = batch_age_days(batch.storage_date)
+    return (
+        f"Batch #{batch.id} expired: stored for {age} days "
+        f"(limit {SHELF_LIFE_DAYS} days, exceeded by {age - SHELF_LIFE_DAYS} days)"
+    )
+
+
+def _classify(deviation_abs: float, threshold: float) -> str:
+    if deviation_abs <= threshold * 0.25:
         return "excellent"
-    if deviation_abs <= tolerance * 0.6:
+    if deviation_abs <= threshold * 0.6:
         return "good"
-    if deviation_abs <= tolerance:
+    if deviation_abs <= threshold:
         return "fair"
-    if deviation_abs <= tolerance * CRITICAL_MULTIPLIER:
+    if deviation_abs <= threshold * CRITICAL_MULTIPLIER:
         return "low"
     return "critical"
 
 
-def evaluate_quality(temperature: float, humidity: float, country: str = DEFAULT_COUNTRY) -> list[dict]:
-    """Classify temperature and humidity on the excellent/good/fair/low/critical scale.
+def _ideal_and_threshold(country: Country, metric: str) -> tuple[float, float]:
+    if metric == "temperature":
+        return country.ideal_temperature, country.temperature_threshold
+    return country.ideal_humidity, country.humidity_threshold
 
-    Always returns 2 entries (one per metric), even when everything is fine —
-    unlike evaluate_measure() which only keeps the alerting metrics. Each entry
-    is {"metric", "value", "tier", "direction", "reason"}; "direction" is None for
-    excellent/good/fair (the measurement is within tolerance, there is no point
-    flagging a direction).
-    """
-    params = _params(country)
+
+def evaluate_quality(temperature: float, humidity: float, country: Country) -> list[dict]:
+    """Classifies both metrics; always returns 2 entries
+    {"type", "value", "tier", "direction", "reason"}."""
     values = {"temperature": temperature, "humidity": humidity}
     results = []
-    for label, unit, key in _METRICS:
-        value = values[key]
-        ideal, tolerance = params.threshold(key)
+    for metric, unit in _METRICS:
+        value = values[metric]
+        ideal, threshold = _ideal_and_threshold(country, metric)
         deviation = value - ideal
-        tier = _classify(abs(deviation), tolerance)
+        tier = _classify(abs(deviation), threshold)
         if tier in ALERTING_TIERS:
             direction = "too high" if deviation > 0 else "too low"
-            min_bound, max_bound = ideal - tolerance, ideal + tolerance
             reason = (
-                f"{label} {direction}: {value:.1f}{unit} "
-                f"(threshold {min_bound:.1f}–{max_bound:.1f}{unit})"
+                f"{metric} {direction}: {value:.1f}{unit} "
+                f"(threshold {ideal - threshold:.1f}–{ideal + threshold:.1f}{unit})"
             )
         else:
             direction = None
-            reason = (
-                f"{label} {tier}: {value:.1f}{unit} "
-                f"(ideal {ideal:.1f}{unit} ±{tolerance:.1f}{unit})"
-            )
-        results.append({
-            "metric": label,
-            "value": value,
-            "tier": tier,
-            "direction": direction,
-            "reason": reason,
-            # Technical type, used as a component of the dedup key of
-            # persisted alerts (cf. services/alert_lifecycle.py).
-            "type": key,
-        })
+            reason = f"{metric} {tier}: {value:.1f}{unit} (ideal {ideal:.1f}{unit} ±{threshold:.1f}{unit})"
+        results.append({"type": metric, "value": value, "tier": tier, "direction": direction, "reason": reason})
     return results
 
 
-def evaluate_measure(temperature: float, humidity: float, country: str = DEFAULT_COUNTRY) -> list[dict]:
-    """Anomalies requiring an alert ("low" or "critical" tier), subset of evaluate_quality()."""
+def evaluate_measurement(temperature: float, humidity: float, country: Country) -> list[dict]:
+    """Anomalies requiring an alert ("low" or "critical" tier)."""
     return [a for a in evaluate_quality(temperature, humidity, country) if a["tier"] in ALERTING_TIERS]
 
 
-def is_measure_out_of_range(
-    temperature: float, humidity: float, country: str = DEFAULT_COUNTRY
-) -> tuple[bool, str]:
-    anomalies = evaluate_measure(temperature, humidity, country)
-    if not anomalies:
-        return False, ""
-    return True, " / ".join(a["reason"] for a in anomalies)
+def severity_of(anomalies: list[dict]) -> str:
+    return "critical" if any(a["tier"] == "critical" for a in anomalies) else "low"
 
 
-def problematic_batch_reason(
-    storage_date: date, country: str = DEFAULT_COUNTRY
-) -> tuple[bool, str]:
-    if compute_batch_status(storage_date, country) != "expired":
-        return False, ""
-    limit = _params(country).shelf_life_days
-    age_days = (date.today() - storage_date).days
-    reason = (
-        f"Expired batch: stored for {age_days} days "
-        f"(limit {limit} days, exceeded by {age_days - limit} days)"
+def sensors_with_country(db, country_id: int | None = None) -> dict[int, Country]:
+    """sensor id -> country, through sensor -> warehouse -> country."""
+    q = (
+        db.query(Sensor.id, Country)
+        .join(Warehouse, Sensor.warehouse_id == Warehouse.id)
+        .join(Country, Warehouse.country_id == Country.id)
     )
-    return True, reason
+    if country_id is not None:
+        q = q.filter(Country.id == country_id)
+    return {sensor_id: country for sensor_id, country in q.all()}
 
 
-def latest_measures_per_warehouse(db, warehouses: set[str] | None = None):
-    """The latest reading of each warehouse, optionally restricted to a subset.
-
-    Extracted here because three callers need it with exactly the same definition
-    of "latest reading": the /alerts router, the e-mail notifier and the
-    synchronisation of persisted alerts.
-    """
-    from sqlalchemy import func
-
-    from app.models import Measure
-
-    subquery = db.query(
-        Measure.warehouse_id, func.max(Measure.timestamp).label("max_ts")
-    )
-    if warehouses is not None:
-        if not warehouses:
+def latest_measurements(db, sensor_ids=None) -> list[Measurement]:
+    """The latest reading of each sensor, optionally restricted to some sensors."""
+    sub = db.query(Measurement.sensor_id, func.max(Measurement.timestamp).label("max_ts"))
+    if sensor_ids is not None:
+        if not sensor_ids:
             return []
-        subquery = subquery.filter(Measure.warehouse_id.in_(warehouses))
-    subquery = subquery.group_by(Measure.warehouse_id).subquery()
-
+        sub = sub.filter(Measurement.sensor_id.in_(list(sensor_ids)))
+    sub = sub.group_by(Measurement.sensor_id).subquery()
     return (
-        db.query(Measure)
-        .join(
-            subquery,
-            (Measure.warehouse_id == subquery.c.warehouse_id)
-            & (Measure.timestamp == subquery.c.max_ts),
-        )
+        db.query(Measurement)
+        .join(sub, (Measurement.sensor_id == sub.c.sensor_id) & (Measurement.timestamp == sub.c.max_ts))
         .all()
     )
 
 
-def compute_alerts(db, country: str | None = None):
-    """Computes the alerts (expired batches, "low"/"critical" out-of-range measurements), filtered by country if provided.
+def batches_of_country(db, country_id: int | None = None):
+    q = db.query(Batch)
+    if country_id is not None:
+        q = q.join(Warehouse, Batch.warehouse_id == Warehouse.id).filter(Warehouse.country_id == country_id)
+    return q
 
-    Expired batches are never filtered: an expired batch is always reported.
 
-    For measurements, only the LATEST reading of each warehouse is considered (at
-    most one alert per warehouse): an alert reflects the current state, not every
-    past breach — otherwise a warehouse with weeks of out-of-range readings would
-    generate dozens of alerts for the same problem. The full history stays
-    available through GET /measures.
+def compute_alerts(db, country_id: int | None = None):
+    """Current anomalies: expired batches, and the latest reading of each sensor
+    when it is "low"/"critical". Only the latest reading counts: an alert
+    reflects the current state, not every past breach.
 
-    Logic shared between the /alerts router (read), the e-mail notifier
-    (automatic trigger) and alert persistence: returns raw tuples rather than
-    Pydantic schemas, to stay reusable from all three sides.
+    Returns ([(batch, reason)], [(measurement, reason, severity, anomalies)]).
     """
-    from app.models import Batch
-
-    all_batches = db.query(Batch).all()
-    country_by_warehouse = {b.warehouse_id: b.country for b in all_batches}
-
-    batches = [b for b in all_batches if not country or b.country == country]
-    country_warehouses = {b.warehouse_id for b in batches} if country else None
-
     problematic_batches = []
-    for batch in batches:
-        is_problematic, reason = problematic_batch_reason(batch.storage_date, batch.country)
-        if is_problematic:
-            batch.status = "expired"
-            problematic_batches.append((batch, reason))
+    for batch in batches_of_country(db, country_id).all():
+        batch.status = compute_batch_status(batch.storage_date)
+        if batch.status == "expired":
+            problematic_batches.append((batch, expiration_reason(batch)))
 
-    out_of_range_measures = []
-    for measure in latest_measures_per_warehouse(db, country_warehouses):
-        measure_country = country_by_warehouse.get(measure.warehouse_id, DEFAULT_COUNTRY)
-        anomalies = evaluate_measure(measure.temperature, measure.humidity, measure_country)
-        if not anomalies:
-            continue
-        severity = "critical" if any(a["tier"] == "critical" for a in anomalies) else "low"
-        reason = " / ".join(a["reason"] for a in anomalies)
-        out_of_range_measures.append((measure, reason, severity))
-
-    return problematic_batches, out_of_range_measures
+    countries = sensors_with_country(db, country_id)
+    out_of_range = []
+    for measurement in latest_measurements(db, countries.keys()):
+        anomalies = evaluate_measurement(measurement.temperature, measurement.humidity, countries[measurement.sensor_id])
+        if anomalies:
+            reason = " / ".join(a["reason"] for a in anomalies)
+            out_of_range.append((measurement, reason, severity_of(anomalies), anomalies))
+    return problematic_batches, out_of_range
